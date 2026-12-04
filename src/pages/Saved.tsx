@@ -34,7 +34,10 @@ export default function Saved() {
   // the nav badge) keeps rents current while the page is open. A live rent is
   // only applied when it was observed after this page's fetch was issued, so a
   // rent the nav loaded earlier never overwrites the fresher one fetched here.
-  const { rents } = useSavedRents();
+  // The reverse direction matters too: every read this page makes is handed
+  // to that state (observe), so the nav badge counts the rents shown here even
+  // when Realtime is off and its own read is older.
+  const { rents, observe } = useSavedRents();
   // Seq of the read each row came from: the page's initial fetch, or the
   // smaller fetch that pulled in a listing saved later from another tab.
   const rowSeq = useRef(new Map<string, number>());
@@ -65,6 +68,9 @@ export default function Saved() {
           if (!isSharedView) backfillSnapshots(data || []);
           rowSeq.current = new Map((data || []).map((l: any) => [l.id, seq]));
           setListings(data || []);
+          // A shared list can include listings the viewer saved too; observe
+          // ignores the rest.
+          observe(data || [], seq);
         }
         setLoading(false);
       });
@@ -108,6 +114,7 @@ export default function Saved() {
           if (added.length === 0) return;
           backfillSnapshots(added);
           added.forEach((l: any) => rowSeq.current.set(l.id, seq));
+          observe(added, seq);
           setListings((prev) => {
             const present = new Set(prev.map((l) => l.id));
             return [...prev, ...added.filter((l: any) => !present.has(l.id))];
@@ -116,7 +123,7 @@ export default function Saved() {
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [isSharedView]);
+  }, [isSharedView, observe]);
 
   const handleUnsave = (id: string) => {
     toggleSaved(id);

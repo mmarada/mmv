@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabase";
 import { SAVED_CHANGED_EVENT, SAVED_STORAGE_KEYS, countPriceDrops, getSavedIds } from "../utils/saved";
 
-type PriceRow = { id: string; rent?: number | string | null; budget?: number | string | null };
+export type PriceRow = { id: string; rent?: number | string | null; budget?: number | string | null };
 
 // Realtime rejects `in` filters longer than this; past it we listen to every
 // listing update and drop the ones that aren't saved.
@@ -18,6 +18,10 @@ export type LiveRent = { rent?: number | string | null; budget?: number | string
 export type SavedRents = {
   drops: number;
   rents: ReadonlyMap<string, LiveRent>;
+  // Hand rents read elsewhere (e.g. the Saved page's own fetch) to the shared
+  // state, with the seq from nextRentSeq() taken when that read was issued.
+  // Rows that aren't saved, or are older than what's already known, are ignored.
+  observe: (rows: PriceRow[], seq: number) => void;
 };
 
 let rentSeq = 0;
@@ -39,7 +43,7 @@ export function nextRentSeq(): number {
 // snapshot backfills all fire SAVED_CHANGED_EVENT; when the rows already in
 // memory cover every saved id the count is recomputed without a request.
 export function useSavedRentsState(): SavedRents {
-  const [state, setState] = useState<SavedRents>({ drops: 0, rents: new Map() });
+  const [state, setState] = useState<Omit<SavedRents, "observe">>({ drops: 0, rents: new Map() });
   const rows = useRef<(PriceRow & { seq: number })[]>([]);
   const fetchedKey = useRef<string | null>(null);
   const requestId = useRef(0);
@@ -49,6 +53,8 @@ export function useSavedRentsState(): SavedRents {
   const channel = useRef<RealtimeChannel | null>(null);
   const subscribedIds = useRef(new Set<string>());
   const channelSeq = useRef(0);
+  const observeRef = useRef<SavedRents["observe"]>(() => {});
+  const observe = useCallback<SavedRents["observe"]>((r, seq) => observeRef.current(r, seq), []);
 
   useEffect(() => {
     const recount = () => {
@@ -78,22 +84,43 @@ export function useSavedRentsState(): SavedRents {
         return;
       }
       const pushed = pushedDuringFetch.current;
-      rows.current = (data || []).map((r: PriceRow) => ({ ...r, seq, ...pushed.get(r.id) }));
+      // Keep whichever observation is newer: a Realtime push always is (it
+      // arrived after this request was issued); a row the Saved page read is
+      // only if its request was issued after this one.
+      rows.current = (data || []).map((r: PriceRow) => {
+        const newer = pushed.get(r.id);
+        return newer && newer.seq > seq ? { ...r, ...newer } : { ...r, seq };
+      });
       recount();
     };
 
+    // Applies rows observed at `seq` that are newer than what's in memory.
+    // Returns true when something in memory changed. Every row is also kept
+    // for an in-flight fetch, which re-applies it if it's newer than that read;
+    // a row not in memory yet is left to that fetch.
+    const apply = (incoming: PriceRow[], seq: number) => {
+      const saved = new Set(getSavedIds());
+      let changed = false;
+      for (const row of incoming) {
+        if (!saved.has(row.id)) continue;
+        const patch = { id: row.id, rent: row.rent, budget: row.budget, seq };
+        const pending = pushedDuringFetch.current.get(row.id);
+        if (!pending || pending.seq < seq) pushedDuringFetch.current.set(row.id, patch);
+        const i = rows.current.findIndex((r) => r.id === row.id);
+        if (i !== -1 && rows.current[i].seq < seq) {
+          rows.current = rows.current.map((r, j) => (j === i ? { ...r, ...patch } : r));
+          changed = true;
+        }
+      }
+      return changed;
+    };
+
     const onRentUpdate = (row: PriceRow) => {
-      if (!getSavedIds().includes(row.id)) return;
-      const patch = { id: row.id, rent: row.rent, budget: row.budget, seq: nextRentSeq() };
-      pushedDuringFetch.current.set(row.id, patch);
-      let found = false;
-      rows.current = rows.current.map((r) => {
-        if (r.id !== row.id) return r;
-        found = true;
-        return { ...r, ...patch };
-      });
-      // Not fetched yet: the pending fetch picks the patch up when it lands.
-      if (found) recount();
+      if (apply([row], nextRentSeq())) recount();
+    };
+
+    observeRef.current = (incoming, seq) => {
+      if (apply(incoming, seq)) recount();
     };
 
     const unsubscribe = () => {
@@ -144,6 +171,7 @@ export function useSavedRentsState(): SavedRents {
     window.addEventListener("storage", onStorage);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      observeRef.current = () => {};
       requestId.current++;
       unsubscribe();
       window.removeEventListener(SAVED_CHANGED_EVENT, onChanged);
@@ -152,5 +180,5 @@ export function useSavedRentsState(): SavedRents {
     };
   }, []);
 
-  return state;
+  return useMemo(() => ({ ...state, observe }), [state, observe]);
 }
